@@ -470,22 +470,6 @@ func Download(ctx context.Context, options Options) (*Result, error) {
 	return download(ctx, options, p)
 }
 
-type limitedWriter struct {
-	writer    io.Writer
-	remaining int64
-	exceeded  bool
-}
-
-func (w *limitedWriter) Write(data []byte) (int, error) {
-	if int64(len(data)) > w.remaining {
-		w.exceeded = true
-		return 0, errors.New("HLS temporary storage limit exceeded")
-	}
-	n, err := w.writer.Write(data)
-	w.remaining -= int64(n)
-	return n, err
-}
-
 func download(ctx context.Context, options Options, p *processor) (_ *Result, resultErr error) {
 	var err error
 	p.limit = options.MaxBytes
@@ -575,36 +559,28 @@ func download(ctx context.Context, options Options, p *processor) (_ *Result, re
 		return nil, errors.New("HLS temporary storage limit exceeded")
 	}
 	out := filepath.Join(p.dir, "output.mp4")
-	f, err := os.OpenFile(out, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
-	if err != nil {
-		return nil, errors.New("cannot create HLS output")
-	}
 	args = append(args, "-c", "copy")
 	probe := exec.CommandContext(ctx, "ffprobe", "-v", "error", "-protocol_whitelist", "file,crypto", "-allowed_extensions", "ALL", "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", audioInput)
 	codec, err := probe.Output()
 	if err != nil {
-		f.Close()
 		return nil, errors.New("FFprobe could not read HLS media")
 	}
 	codecNames := strings.Fields(string(codec))
 	if len(codecNames) > 0 && codecNames[0] == "aac" {
 		args = append(args, "-bsf:a", "aac_adtstoasc")
 	}
-	args = append(args, "-movflags", "frag_keyframe+empty_moov", "-f", "mp4", "pipe:1")
-	bounded := &limitedWriter{writer: f, remaining: remaining}
+	args = append(args, "-movflags", "+faststart", "-fs", strconv.FormatInt(remaining+1, 10), "-f", "mp4", out)
 	command := exec.CommandContext(ctx, "ffmpeg", args...)
-	command.Stdout = bounded
 	runErr := command.Run()
-	closeErr := f.Close()
-	if bounded.exceeded {
-		return nil, errors.New("HLS temporary storage limit exceeded")
-	}
-	if runErr != nil || closeErr != nil {
+	if runErr != nil {
 		return nil, errors.New("FFmpeg could not remux HLS media")
 	}
 	info, err := os.Stat(out)
 	if err != nil || info.Size() == 0 {
 		return nil, errors.New("HLS remux produced no output")
+	}
+	if info.Size() > remaining {
+		return nil, errors.New("HLS temporary storage limit exceeded")
 	}
 	return &Result{Path: out, dir: p.dir}, nil
 }

@@ -24,3 +24,5 @@ Nếu máy vẫn dùng Go 32-bit đã cài trước đó, có thể thay lệnh 
 Giữ riêng `.env`, file session, cơ sở dữ liệu và `DATA_KEY_FILE`. Khóa dữ liệu cần thiết để đọc session và thông tin nguồn đã mã hóa. Xem [hướng dẫn build và triển khai](deploy/README.md) để đóng gói binary Linux và cấu hình VPS.
 
 HLS cần FFmpeg và đủ dung lượng tạm cho các segment cùng file đã ghép. Dashboard hiển thị lưu lượng mạng được ghi nhận trong thời gian ứng dụng đang chạy.
+
+Để phát trực tiếp trong Telegram, chọn **Video** khi tạo tác vụ. Nguồn MPEG-TS và HLS được ghép sang MP4 không mã hóa lại, sau đó xóa file tạm. Chế độ này yêu cầu video H.264 và âm thanh AAC nếu có âm thanh. Nếu nguồn dùng codec khác, tác vụ báo lỗi để bạn biết cần một nguồn tương thích.

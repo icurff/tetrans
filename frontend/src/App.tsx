@@ -835,6 +835,7 @@ function NewTransfer({ close }: { close: () => void }) {
   });
   const form = watch();
   const [advanced, setAdvanced] = useState(false);
+  const [mediaTypeChosen, setMediaTypeChosen] = useState(false);
   const chats = useQuery({
     queryKey: ["chats"],
     queryFn: () => request<Chat[]>("/telegram/chats"),
@@ -860,6 +861,9 @@ function NewTransfer({ close }: { close: () => void }) {
         userAgent: form.userAgent,
         cookie: form.cookie,
       }),
+    onSuccess: (source) => {
+      if (!mediaTypeChosen && (source.type === "hls" || /\.ts$/i.test(source.filename))) setValue("mediaType", "video");
+    },
   });
   const create = useMutation({
     mutationFn: () => post("/transfers", { ...form, sourceType: inspect.data?.type ?? "" }),
@@ -870,6 +874,15 @@ function NewTransfer({ close }: { close: () => void }) {
   });
   function field(name: keyof typeof form, value: string) {
     setValue(name, value, { shouldDirty: true, shouldValidate: true });
+    if (name === "mediaType") setMediaTypeChosen(true);
+    if (name === "url" && !mediaTypeChosen) {
+      try {
+        const pathname = new URL(value).pathname;
+        setValue("mediaType", /\.(?:ts|m3u8)$/i.test(pathname) ? "video" : "document");
+      } catch {
+        setValue("mediaType", "document");
+      }
+    }
     if (["url", "referer", "userAgent", "cookie"].includes(name)) {
       setValue("quality", "");
       inspect.reset();

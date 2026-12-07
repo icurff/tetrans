@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"teletransfer/internal/hls"
+	"teletransfer/internal/media"
 	"teletransfer/internal/safehttp"
 
 	"github.com/gotd/td/telegram"
@@ -277,9 +278,11 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 		}
 	}()
 	var uploadReader io.Reader
+	var videoInfo media.Video
 	var size int64
 	name := task.Filename
 	isHLS := strings.HasSuffix(strings.ToLower(parsed.Path), ".m3u8") || task.SourceType == "hls"
+	remuxedSource := isHLS
 	if isHLS {
 		result, err := hls.Download(ctx, hls.Options{URL: task.URL, Quality: task.Quality, Headers: hls.Headers{Referer: task.Referer, UserAgent: task.UserAgent, Cookie: task.Cookie}, MaxBytes: limit * 2, TempDir: w.tempDir, OnProgress: func(n int64) { reader.bytes.Store(n) }})
 		if err != nil {
@@ -302,6 +305,13 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 		uploadReader = f
 		if name == "" {
 			name = "video.mp4"
+		}
+		name = media.MP4Name(name)
+		if task.MediaType == "video" {
+			videoInfo, err = media.Probe(ctx, result.Path)
+			if err != nil {
+				return err
+			}
 		}
 	} else {
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, task.URL, nil)
@@ -358,7 +368,8 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 		reader.reader = buffered
 		uploadReader = reader
 		size = response.ContentLength
-		if size < 0 {
+		isTS := strings.EqualFold(path.Ext(response.Request.URL.Path), ".ts") || strings.EqualFold(path.Ext(name), ".ts") || strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "video/mp2t") || (len(prefix) > 376 && prefix[0] == 0x47 && prefix[188] == 0x47 && prefix[376] == 0x47)
+		if size < 0 || isTS {
 			f, err := os.CreateTemp(w.tempDir, "teletransfer-*")
 			if err != nil {
 				return errors.New("cannot create temporary file")
@@ -373,6 +384,34 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 				return errors.New("cannot read temporary file")
 			}
 			uploadReader = f
+			if isTS {
+				if response.ContentLength >= 0 && reader.bytes.Load() != response.ContentLength {
+					return errors.New("source ended before its advertised size")
+				}
+				remuxed, err := media.RemuxTS(ctx, f.Name(), w.tempDir, limit)
+				if err != nil {
+					return err
+				}
+				defer os.Remove(remuxed)
+				out, err := os.Open(remuxed)
+				if err != nil {
+					return errors.New("cannot open remuxed video")
+				}
+				defer out.Close()
+				info, err := out.Stat()
+				if err != nil {
+					return errors.New("cannot read remuxed video size")
+				}
+				size, uploadReader = info.Size(), out
+				name = media.MP4Name(name)
+				if task.MediaType == "video" {
+					videoInfo, err = media.Probe(ctx, remuxed)
+					if err != nil {
+						return err
+					}
+				}
+				remuxedSource = true
+			}
 		}
 	}
 	if name == "." || name == "/" || name == "" {
@@ -397,7 +436,7 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 		}
 		return errors.New("upload or source download failed")
 	}
-	if !isHLS && reader.bytes.Load() != size {
+	if !remuxedSource && reader.bytes.Load() != size {
 		return errors.New("source ended before its advertised size")
 	}
 	var randomBytes [8]byte
@@ -422,7 +461,7 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 	}
 	media := &tg.InputMediaUploadedDocument{File: file, MimeType: mimeType, ForceFile: task.MediaType != "video", Attributes: []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: name}}}
 	if task.MediaType == "video" {
-		media.Attributes = append(media.Attributes, &tg.DocumentAttributeVideo{SupportsStreaming: true})
+		media.Attributes = append(media.Attributes, &tg.DocumentAttributeVideo{SupportsStreaming: true, Duration: videoInfo.Duration, W: videoInfo.Width, H: videoInfo.Height})
 	}
 	updates, err := client.API().MessagesSendMedia(ctx, &tg.MessagesSendMediaRequest{Peer: peer, Media: media, Message: task.Caption, RandomID: randomID})
 	if err != nil {

@@ -1,6 +1,7 @@
 package hls
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"net/http"
@@ -180,8 +181,28 @@ func TestDownloadRemuxesAndCleansUp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info, err := os.Stat(result.Path); err != nil || info.Size() == 0 {
+	info, err := os.Stat(result.Path)
+	if err != nil || info.Size() == 0 {
 		t.Fatalf("missing output: %v", err)
+	}
+	var inputSize int64
+	for name, contents := range responses {
+		if strings.HasSuffix(name, ".ts") {
+			inputSize += int64(len(contents))
+		}
+	}
+	limited := fakeProcessor(t, responses, Headers{})
+	if truncated, err := download(context.Background(), Options{URL: pURL, TempDir: t.TempDir(), MaxBytes: inputSize + info.Size()/2}, limited); err == nil {
+		truncated.Cleanup()
+		t.Fatal("expected output quota to reject a truncated remux")
+	}
+	mp4, err := os.ReadFile(result.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moov, mdat := bytes.Index(mp4, []byte("moov")), bytes.Index(mp4, []byte("mdat"))
+	if moov < 0 || mdat < 0 || moov > mdat || bytes.Contains(mp4, []byte("moof")) {
+		t.Fatal("output is not a fast-start MP4")
 	}
 	if probe, err := exec.LookPath("ffprobe"); err == nil {
 		if output, err := exec.Command(probe, "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_type", "-of", "csv=p=0", result.Path).Output(); err != nil || !strings.Contains(string(output), "video") {
