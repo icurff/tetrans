@@ -1,0 +1,8 @@
+.env
+*.session
+data/
+dist/
+!internal/web/dist/
+internal/web/dist/*
+!internal/web/dist/.gitkeep
+node_modules/

@@ -1,0 +1,82 @@
+package api
+
+import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/glebarez/sqlite"
+	"gorm.io/gorm"
+	"teletransfer/internal/telegrammanager"
+	"teletransfer/internal/transfer"
+)
+
+type fakeWorker struct{}
+
+func (fakeWorker) Cancel(uint) bool                { return true }
+func (fakeWorker) Speeds() map[uint]transfer.Speed { return nil }
+func (fakeWorker) BeginLogout() bool               { return true }
+func (fakeWorker) EndLogout()                      {}
+
+func TestLoginAndAuthenticatedAPI(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := transfer.NewSecureStore(db, bytes.Repeat([]byte{2}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(store, telegrammanager.New(nil), fakeWorker{}, db, "test-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := s.Router(http.NotFoundHandler())
+	request := httptest.NewRequest("GET", "http://localhost/api/transfers", nil)
+	response := httptest.NewRecorder()
+	r.ServeHTTP(response, request)
+	if response.Code != 401 {
+		t.Fatalf("unauthenticated: %d", response.Code)
+	}
+	request = httptest.NewRequest("POST", "http://localhost/api/auth/login", bytes.NewBufferString(`{"password":"test-password"}`))
+	request.Header.Set("Content-Type", "application/json")
+	response = httptest.NewRecorder()
+	r.ServeHTTP(response, request)
+	if response.Code != 200 {
+		t.Fatalf("login: %d %s", response.Code, response.Body)
+	}
+	cookies := response.Result().Cookies()
+	if len(cookies) == 0 || !cookies[0].HttpOnly {
+		t.Fatal("missing secure session cookie")
+	}
+	request = httptest.NewRequest("GET", "http://localhost/api/transfers", nil)
+	request.AddCookie(cookies[0])
+	response = httptest.NewRecorder()
+	r.ServeHTTP(response, request)
+	if response.Code != 200 {
+		t.Fatalf("authenticated: %d", response.Code)
+	}
+	request = httptest.NewRequest("POST", "http://localhost/api/auth/logout", nil)
+	request.AddCookie(cookies[0])
+	request.Header.Set("Origin", "https://evil.example")
+	response = httptest.NewRecorder()
+	r.ServeHTTP(response, request)
+	if response.Code != 403 {
+		t.Fatalf("cross-origin: %d", response.Code)
+	}
+	request = httptest.NewRequest("POST", "http://localhost/api/auth/logout", nil)
+	request.AddCookie(cookies[0])
+	response = httptest.NewRecorder()
+	r.ServeHTTP(response, request)
+	if response.Code != 204 {
+		t.Fatalf("logout: %d", response.Code)
+	}
+	request = httptest.NewRequest("GET", "http://localhost/api/transfers", nil)
+	request.AddCookie(cookies[0])
+	response = httptest.NewRecorder()
+	r.ServeHTTP(response, request)
+	if response.Code != 401 {
+		t.Fatalf("logged out: %d", response.Code)
+	}
+}
