@@ -24,6 +24,9 @@ type Task struct {
 	Filename        string    `json:"filename"`
 	Caption         string    `json:"caption"`
 	Destination     string    `json:"destination"`
+	TopicID         int       `json:"topicId,omitempty"`
+	Rotation        int       `json:"rotation,omitempty"`
+	TopicTitle      string    `json:"topicTitle,omitempty"`
 	MediaType       string    `json:"mediaType"`
 	Quality         string    `json:"quality,omitempty"`
 	SourceType      string    `json:"sourceType"`

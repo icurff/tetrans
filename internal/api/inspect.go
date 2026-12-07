@@ -35,6 +35,7 @@ func (s *Server) inspect(c *gin.Context) {
 		fail(c, 400, "Invalid source URL")
 		return
 	}
+	req.Header.Set("Accept-Encoding", "identity")
 	if input.Referer != "" {
 		req.Header.Set("Referer", input.Referer)
 	}
@@ -44,7 +45,8 @@ func (s *Server) inspect(c *gin.Context) {
 	if input.Cookie != "" {
 		req.Header.Set("Cookie", input.Cookie)
 	}
-	resp, err := safehttp.New().Do(req)
+	client := safehttp.New()
+	resp, err := client.Do(req)
 	if err != nil {
 		fail(c, 502, "Cannot reach source")
 		return
@@ -71,7 +73,13 @@ func (s *Server) inspect(c *gin.Context) {
 	content := strings.ToLower(resp.Header.Get("Content-Type"))
 	isHLS := strings.Contains(content, "mpegurl") || bytes.HasPrefix(bytes.TrimSpace(first), []byte("#EXTM3U"))
 	if !isHLS {
-		c.JSON(200, gin.H{"type": "direct", "filename": name, "size": resp.ContentLength, "qualities": []any{}})
+		result := gin.H{"type": "direct", "filename": name, "size": resp.ContentLength, "qualities": []any{}}
+		if len(first) >= 8 && string(first[4:8]) == "ftyp" {
+			if info, err := inspectMP4(ctx, client, req, resp, first); err == nil {
+				result["width"], result["height"], result["duration"] = info.Width, info.Height, info.Duration
+			}
+		}
+		c.JSON(200, result)
 		return
 	}
 	inspection, err := hls.Inspect(ctx, input.URL, hls.Headers{Referer: input.Referer, UserAgent: input.UserAgent, Cookie: input.Cookie})

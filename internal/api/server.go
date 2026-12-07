@@ -91,6 +91,7 @@ func (s *Server) Router(static http.Handler) *gin.Engine {
 	api.DELETE("/transfers/:id", s.remove)
 	api.GET("/telegram/status", func(c *gin.Context) { c.JSON(200, s.telegram.Status()) })
 	api.GET("/telegram/chats", s.chats)
+	api.GET("/telegram/topics", s.topics)
 	api.POST("/telegram/auth/start", s.startAuth)
 	api.POST("/telegram/auth/code", s.code)
 	api.POST("/telegram/auth/password", s.telegramPassword)
@@ -229,7 +230,10 @@ func (s *Server) tasks() ([]transfer.Task, error) {
 }
 
 func (s *Server) create(c *gin.Context) {
-	var in struct{ URL, Filename, Caption, Referer, UserAgent, Cookie, Destination, MediaType, Quality, SourceType string }
+	var in struct {
+		URL, Filename, Caption, Referer, UserAgent, Cookie, Destination, MediaType, Quality, SourceType string
+		TopicID, Rotation                                                                               int
+	}
 	if c.ShouldBindJSON(&in) != nil {
 		fail(c, 400, "Invalid request")
 		return
@@ -251,6 +255,34 @@ func (s *Server) create(c *gin.Context) {
 		fail(c, 400, "Destination unavailable; refresh chats")
 		return
 	}
+	if in.TopicID < 0 {
+		fail(c, 400, "Invalid topic")
+		return
+	}
+	if in.Rotation != 0 && in.Rotation != 90 && in.Rotation != 180 && in.Rotation != 270 {
+		fail(c, 400, "Invalid rotation")
+		return
+	}
+	var topicTitle string
+	if in.TopicID > 0 {
+		topics, err := s.telegram.Topics(c.Request.Context(), in.Destination)
+		if err != nil {
+			fail(c, 502, "Cannot load Telegram topics")
+			return
+		}
+		found := false
+		for _, topic := range topics {
+			if topic.ID == in.TopicID && !topic.Closed {
+				found = true
+				topicTitle = topic.Title
+				break
+			}
+		}
+		if !found {
+			fail(c, 400, "Topic unavailable or closed; refresh topics")
+			return
+		}
+	}
 	if in.MediaType == "" {
 		in.MediaType = "document"
 	}
@@ -269,7 +301,7 @@ func (s *Server) create(c *gin.Context) {
 		fail(c, 400, "Input too long")
 		return
 	}
-	task, err := s.store.CreateTask(transfer.Task{URL: in.URL, Filename: in.Filename, Caption: in.Caption, Referer: in.Referer, UserAgent: in.UserAgent, Cookie: in.Cookie, Destination: in.Destination, MediaType: in.MediaType, Quality: in.Quality, SourceType: in.SourceType, TelegramUserID: status.UserID})
+	task, err := s.store.CreateTask(transfer.Task{URL: in.URL, Filename: in.Filename, Caption: in.Caption, Referer: in.Referer, UserAgent: in.UserAgent, Cookie: in.Cookie, Destination: in.Destination, TopicID: in.TopicID, TopicTitle: topicTitle, Rotation: in.Rotation, MediaType: in.MediaType, Quality: in.Quality, SourceType: in.SourceType, TelegramUserID: status.UserID})
 	if err != nil {
 		fail(c, 500, "Cannot create transfer")
 		return
@@ -363,6 +395,15 @@ func (s *Server) chats(c *gin.Context) {
 		return
 	}
 	c.JSON(200, chats)
+}
+
+func (s *Server) topics(c *gin.Context) {
+	topics, err := s.telegram.Topics(c.Request.Context(), c.Query("destination"))
+	if err != nil {
+		fail(c, 502, "Cannot load Telegram topics")
+		return
+	}
+	c.JSON(200, topics)
 }
 func (s *Server) startAuth(c *gin.Context) {
 	var v struct {

@@ -4,6 +4,8 @@ export interface Transfer {
   filename: string;
   caption?: string;
   destination?: string;
+  topicId?: number;
+  topicTitle?: string;
   messageId?: number;
   downloadedBytes: number;
   uploadedBytes: number;
@@ -35,7 +37,9 @@ export interface Chat {
   id: string | number;
   title: string;
   type: string;
+  forum: boolean;
 }
+export interface Topic { id: number; title: string; closed: boolean }
 
 export class ApiError extends Error {
   constructor(

@@ -27,6 +27,13 @@ type Chat struct {
 	ID    string `json:"id"`
 	Title string `json:"title"`
 	Type  string `json:"type"`
+	Forum bool   `json:"forum"`
+}
+
+type Topic struct {
+	ID     int    `json:"id"`
+	Title  string `json:"title"`
+	Closed bool   `json:"closed"`
 }
 
 type Manager struct {
@@ -36,11 +43,12 @@ type Manager struct {
 	status          Status
 	phone, codeHash string
 	peers           map[string]tg.InputPeerClass
+	forums          map[string]bool
 	ready           bool
 }
 
 func New(client *telegram.Client) *Manager {
-	return &Manager{client: client, status: Status{AuthStep: "connecting"}, peers: map[string]tg.InputPeerClass{"self": &tg.InputPeerSelf{}}}
+	return &Manager{client: client, status: Status{AuthStep: "connecting"}, peers: map[string]tg.InputPeerClass{"self": &tg.InputPeerSelf{}}, forums: make(map[string]bool)}
 }
 
 func (m *Manager) Run(ctx context.Context) error {
@@ -181,6 +189,7 @@ func (m *Manager) Logout(ctx context.Context) error {
 	m.mu.Lock()
 	m.status = Status{AuthStep: "phone"}
 	m.peers = map[string]tg.InputPeerClass{"self": &tg.InputPeerSelf{}}
+	m.forums = make(map[string]bool)
 	m.mu.Unlock()
 	return err
 }
@@ -191,6 +200,7 @@ func (m *Manager) Chats(ctx context.Context) ([]Chat, error) {
 	}
 	items := []Chat{{ID: "self", Title: "Saved Messages", Type: "self"}}
 	peers := map[string]tg.InputPeerClass{"self": &tg.InputPeerSelf{}}
+	forums := make(map[string]bool)
 	err := query.GetDialogs(m.client.API()).BatchSize(100).ForEach(ctx, func(_ context.Context, elem dialogs.Elem) error {
 		if elem.Deleted() {
 			return nil
@@ -206,7 +216,7 @@ func (m *Manager) Chats(ctx context.Context) ([]Chat, error) {
 				return nil
 			}
 			id := "chat:" + strconv.FormatInt(c.ID, 10)
-			items = append(items, Chat{id, c.Title, "group"})
+			items = append(items, Chat{ID: id, Title: c.Title, Type: "group"})
 			peers[id] = p
 		case *tg.InputPeerChannel:
 			c, ok := elem.Entities.Channel(p.ChannelID)
@@ -225,15 +235,16 @@ func (m *Manager) Chats(ctx context.Context) ([]Chat, error) {
 			if c.Megagroup {
 				kind = "group"
 			}
-			items = append(items, Chat{id, c.Title, kind})
+			items = append(items, Chat{ID: id, Title: c.Title, Type: kind, Forum: c.Forum})
 			peers[id] = p
+			forums[id] = c.Forum
 		case *tg.InputPeerUser:
 			u, ok := elem.Entities.User(p.UserID)
 			if !ok || u.Self || u.Deleted || u.AccessHash == 0 {
 				return nil
 			}
 			id := "user:" + strconv.FormatInt(u.ID, 10)
-			items = append(items, Chat{id, fmt.Sprintf("%s %s", u.FirstName, u.LastName), "user"})
+			items = append(items, Chat{ID: id, Title: fmt.Sprintf("%s %s", u.FirstName, u.LastName), Type: "user"})
 			peers[id] = p
 		}
 		return nil
@@ -243,6 +254,79 @@ func (m *Manager) Chats(ctx context.Context) ([]Chat, error) {
 	}
 	m.mu.Lock()
 	m.peers = peers
+	m.forums = forums
 	m.mu.Unlock()
 	return items, nil
+}
+
+// Topics returns all available topics for a forum group.
+func (m *Manager) Topics(ctx context.Context, destination string) ([]Topic, error) {
+	m.mu.RLock()
+	peer, exists := m.peers[destination]
+	forum := m.forums[destination]
+	connected := m.status.Connected && m.ready
+	m.mu.RUnlock()
+	if !connected || !exists || !forum {
+		return nil, errors.New("forum group is unavailable")
+	}
+	return listTopics(ctx, peer, m.client.API().MessagesGetForumTopics)
+}
+
+func listTopics(ctx context.Context, peer tg.InputPeerClass, fetch func(context.Context, *tg.MessagesGetForumTopicsRequest) (*tg.MessagesForumTopics, error)) ([]Topic, error) {
+	req := &tg.MessagesGetForumTopicsRequest{Peer: peer, Limit: 100}
+	var result []Topic
+	seen := make(map[int]bool)
+	for {
+		page, err := fetch(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		if len(page.Topics) == 0 {
+			break
+		}
+		var last *tg.ForumTopic
+		for _, item := range page.Topics {
+			topic, ok := item.(*tg.ForumTopic)
+			if !ok {
+				continue
+			}
+			last = topic
+			if !seen[topic.ID] {
+				seen[topic.ID] = true
+				if !topic.Hidden {
+					result = append(result, Topic{ID: topic.ID, Title: topic.Title, Closed: topic.Closed})
+				}
+			}
+		}
+		if len(seen) >= page.Count {
+			break
+		}
+		if last == nil || last.ID == req.OffsetTopic {
+			return nil, errors.New("cannot paginate Telegram topics")
+		}
+		date := last.Date
+		if !page.OrderByCreateDate {
+			date = 0
+			for _, item := range page.Messages {
+				switch msg := item.(type) {
+				case *tg.Message:
+					if msg.ID == last.TopMessage {
+						date = msg.Date
+					}
+				case *tg.MessageService:
+					if msg.ID == last.TopMessage {
+						date = msg.Date
+					}
+				}
+			}
+			if date == 0 {
+				return nil, errors.New("cannot determine Telegram topic pagination")
+			}
+		}
+		req.OffsetDate, req.OffsetID, req.OffsetTopic = date, last.TopMessage, last.ID
+	}
+	if result == nil {
+		result = []Topic{}
+	}
+	return result, nil
 }

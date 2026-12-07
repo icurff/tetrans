@@ -279,6 +279,7 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 	}()
 	var uploadReader io.Reader
 	var videoInfo media.Video
+	var localInput string
 	var size int64
 	name := task.Filename
 	isHLS := strings.HasSuffix(strings.ToLower(parsed.Path), ".m3u8") || task.SourceType == "hls"
@@ -289,6 +290,7 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 			return fmt.Errorf("HLS processing failed: %w", err)
 		}
 		defer result.Cleanup()
+		localInput = result.Path
 		f, err := os.Open(result.Path)
 		if err != nil {
 			return errors.New("cannot open processed video")
@@ -369,7 +371,7 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 		uploadReader = reader
 		size = response.ContentLength
 		isTS := strings.EqualFold(path.Ext(response.Request.URL.Path), ".ts") || strings.EqualFold(path.Ext(name), ".ts") || strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "video/mp2t") || (len(prefix) > 376 && prefix[0] == 0x47 && prefix[188] == 0x47 && prefix[376] == 0x47)
-		if size < 0 || isTS {
+		if size < 0 || isTS || task.Rotation != 0 {
 			f, err := os.CreateTemp(w.tempDir, "teletransfer-*")
 			if err != nil {
 				return errors.New("cannot create temporary file")
@@ -380,6 +382,10 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 			if err != nil {
 				return errors.New("cannot download source to temporary file")
 			}
+			if response.ContentLength >= 0 && reader.bytes.Load() != response.ContentLength {
+				return errors.New("source ended before its advertised size")
+			}
+			localInput = f.Name()
 			if _, err = f.Seek(0, io.SeekStart); err != nil {
 				return errors.New("cannot read temporary file")
 			}
@@ -393,6 +399,7 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 					return err
 				}
 				defer os.Remove(remuxed)
+				localInput = remuxed
 				out, err := os.Open(remuxed)
 				if err != nil {
 					return errors.New("cannot open remuxed video")
@@ -413,6 +420,25 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 				remuxedSource = true
 			}
 		}
+	}
+	if task.Rotation != 0 {
+		rotated, info, err := media.RotateMP4(ctx, localInput, w.tempDir, task.Rotation, limit)
+		if err != nil {
+			return err
+		}
+		defer os.Remove(rotated)
+		f, err := os.Open(rotated)
+		if err != nil {
+			return errors.New("cannot open rotated video")
+		}
+		defer f.Close()
+		stat, err := f.Stat()
+		if err != nil {
+			return errors.New("cannot read rotated video size")
+		}
+		size, uploadReader, videoInfo = stat.Size(), f, info
+		name = media.MP4Name(name)
+		remuxedSource = true
 	}
 	if name == "." || name == "/" || name == "" {
 		name = "video"
@@ -463,7 +489,9 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 	if task.MediaType == "video" {
 		media.Attributes = append(media.Attributes, &tg.DocumentAttributeVideo{SupportsStreaming: true, Duration: videoInfo.Duration, W: videoInfo.Width, H: videoInfo.Height})
 	}
-	updates, err := client.API().MessagesSendMedia(ctx, &tg.MessagesSendMediaRequest{Peer: peer, Media: media, Message: task.Caption, RandomID: randomID})
+	request := &tg.MessagesSendMediaRequest{Peer: peer, Media: media, Message: task.Caption, RandomID: randomID}
+	request.ReplyTo = topicReply(task.TopicID)
+	updates, err := client.API().MessagesSendMedia(ctx, request)
 	if err != nil {
 		return errors.New("failed to send Telegram message")
 	}
@@ -472,6 +500,13 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 	}
 	*finalizing = false
 	return nil
+}
+
+func topicReply(topicID int) tg.InputReplyToClass {
+	if topicID <= 1 {
+		return nil
+	}
+	return &tg.InputReplyToMessage{ReplyToMsgID: topicID}
 }
 
 func sentMessageID(updates tg.UpdatesClass, randomID int64) int {

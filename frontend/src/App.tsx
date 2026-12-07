@@ -40,7 +40,7 @@ import {
   X,
 } from "lucide-react";
 import { ApiError, bytes, date, post, request } from "./api";
-import type { Chat, Monitor, TelegramStatus, Transfer } from "./api";
+import type { Chat, Monitor, TelegramStatus, Topic, Transfer } from "./api";
 
 type Status = TelegramStatus & {
   authStep?: "phone" | "code" | "password" | "connected";
@@ -77,6 +77,13 @@ const labels: Record<string, string> = {
   NEEDS_REVIEW: "Cần kiểm tra",
 };
 const formatSpeed = (n?: number) => (n == null ? "—" : `${bytes(n)}/s`);
+const formatDuration = (seconds: number) => {
+  const total = Math.round(seconds);
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor(total / 60) % 60;
+  const remainder = total % 60;
+  return hours ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}` : `${minutes}:${String(remainder).padStart(2, "0")}`;
+};
 const NetworkChart = lazy(() => import("./NetworkChart"));
 const useTheme = create<{ dark: boolean; toggle: () => void }>((set) => ({
   dark: localStorage.getItem("teletransfer-theme") === "dark",
@@ -640,6 +647,7 @@ function TransferTable({
                   {item.destination === "self"
                     ? "Saved Messages"
                     : item.destination || "—"}
+                  {item.topicTitle && <small>Topic: {item.topicTitle}</small>}
                 </td>
                 <td className="muted">{date(item.createdAt)}</td>
                 {!compact && (
@@ -826,12 +834,12 @@ function NewTransfer({ close }: { close: () => void }) {
     caption: z.string().max(1024, "Chú thích quá dài"),
     referer: z.string(), userAgent: z.string(), cookie: z.string().max(8192),
     destination: z.string().min(1, "Vui lòng chọn đích gửi"),
-    mediaType: z.string(), quality: z.string(),
+    mediaType: z.string(), quality: z.string(), topicId: z.string(), rotation: z.string(),
   });
   type TransferForm = z.infer<typeof transferSchema>;
   const { watch, setValue, getValues, handleSubmit, formState: { errors } } = useForm<TransferForm>({
     resolver: zodResolver(transferSchema),
-    defaultValues: { url: "", filename: "", caption: "", referer: "", userAgent: "", cookie: "", destination: "", mediaType: "document", quality: "" },
+    defaultValues: { url: "", filename: "", caption: "", referer: "", userAgent: "", cookie: "", destination: "", mediaType: "document", quality: "", topicId: "", rotation: "0" },
   });
   const form = watch();
   const [advanced, setAdvanced] = useState(false);
@@ -839,6 +847,12 @@ function NewTransfer({ close }: { close: () => void }) {
   const chats = useQuery({
     queryKey: ["chats"],
     queryFn: () => request<Chat[]>("/telegram/chats"),
+  });
+  const selectedChat = chats.data?.find((chat) => String(chat.id) === form.destination);
+  const topics = useQuery({
+    queryKey: ["topics", form.destination],
+    queryFn: () => request<Topic[]>(`/telegram/topics?destination=${encodeURIComponent(form.destination)}`),
+    enabled: !!selectedChat?.forum,
   });
   const defaultChat = useQuery({
     queryKey: ["destination"],
@@ -854,6 +868,9 @@ function NewTransfer({ close }: { close: () => void }) {
         type: "direct" | "hls";
         filename: string;
         size: number;
+        width?: number;
+        height?: number;
+        duration?: number;
         qualities: { id: string; label: string }[];
       }>("/sources/inspect", {
         url: form.url,
@@ -866,7 +883,7 @@ function NewTransfer({ close }: { close: () => void }) {
     },
   });
   const create = useMutation({
-    mutationFn: () => post("/transfers", { ...form, sourceType: inspect.data?.type ?? "" }),
+    mutationFn: () => post("/transfers", { ...form, topicId: form.topicId ? Number(form.topicId) : 0, rotation: Number(form.rotation), sourceType: inspect.data?.type ?? "" }),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: ["transfers"] });
       close();
@@ -874,6 +891,7 @@ function NewTransfer({ close }: { close: () => void }) {
   });
   function field(name: keyof typeof form, value: string) {
     setValue(name, value, { shouldDirty: true, shouldValidate: true });
+    if (name === "destination") setValue("topicId", "");
     if (name === "mediaType") setMediaTypeChosen(true);
     if (name === "url" && !mediaTypeChosen) {
       try {
@@ -939,6 +957,8 @@ function NewTransfer({ close }: { close: () => void }) {
               {inspect.data.type === "hls" ? "Nguồn HLS" : "Video trực tiếp"}
               {inspect.data.filename && ` · ${inspect.data.filename}`}
               {inspect.data.size > 0 && ` · ${bytes(inspect.data.size)}`}
+              {inspect.data.width && inspect.data.height ? ` · ${inspect.data.width} × ${inspect.data.height}` : " · Không xác định độ phân giải"}
+              {inspect.data.duration ? ` · ${formatDuration(inspect.data.duration)}` : ""}
             </div>
           )}
           {inspect.data?.type === "hls" &&
@@ -981,6 +1001,17 @@ function NewTransfer({ close }: { close: () => void }) {
               Không thể tải danh sách cuộc trò chuyện. {errorText(chats.error)}
             </Notice>
           )}
+          {selectedChat?.forum && (
+            <label>
+              Topic
+              <select required value={form.topicId} onChange={(e) => field("topicId", e.target.value)} disabled={topics.isFetching || !!topics.error}>
+                <option value="">{topics.isFetching ? "Đang tải topic…" : "Chọn topic"}</option>
+                {topics.data?.map((topic) => <option key={topic.id} value={topic.id} disabled={topic.closed}>{topic.title}{topic.closed ? " (đã đóng)" : ""}</option>)}
+              </select>
+              {topics.error && <Notice retry={() => void topics.refetch()}>Không thể tải topic. {errorText(topics.error)}</Notice>}
+              {topics.data?.length === 0 && <small>Group chưa có topic khả dụng.</small>}
+            </label>
+          )}
           <div className="form-row">
             <label>
               Tên tệp (tùy chọn)
@@ -1001,6 +1032,16 @@ function NewTransfer({ close }: { close: () => void }) {
               </select>
             </label>
           </div>
+          <label>
+            Xoay video
+            <select value={form.rotation} onChange={(e) => field("rotation", e.target.value)}>
+              <option value="0">Không xoay</option>
+              <option value="90">90° sang phải</option>
+              <option value="180">180°</option>
+              <option value="270">270° sang phải</option>
+            </select>
+            <small>Xoay bằng metadata, không mã hóa lại video. Cần tạo tệp tạm trước khi gửi.</small>
+          </label>
           <label>
             Chú thích (tùy chọn)
             <textarea
@@ -1048,7 +1089,7 @@ function NewTransfer({ close }: { close: () => void }) {
             <button type="button" className="secondary" onClick={close}>
               Đóng
             </button>
-            <button className="primary" disabled={create.isPending}>
+              <button className="primary" disabled={create.isPending || (!!selectedChat?.forum && (!form.topicId || topics.isFetching || !!topics.error))}>
               <CloudUpload size={17} />{" "}
               {create.isPending ? "Đang tạo…" : "Bắt đầu truyền"}
             </button>

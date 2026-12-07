@@ -39,3 +39,13 @@ func TestSentMessageID(t *testing.T) {
 		t.Fatalf("got unrelated ID %d", got)
 	}
 }
+
+func TestTopicReply(t *testing.T) {
+	if topicReply(0) != nil || topicReply(1) != nil {
+		t.Fatal("ordinary chats and General must not use reply-to")
+	}
+	reply, ok := topicReply(42).(*tg.InputReplyToMessage)
+	if !ok || reply.ReplyToMsgID != 42 {
+		t.Fatalf("unexpected topic reply: %+v", reply)
+	}
+}
