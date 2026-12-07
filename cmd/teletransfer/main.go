@@ -170,13 +170,16 @@ func run(ctx context.Context) error {
 	sessionPath := env("SESSION_FILE", "data/telegram.session")
 	client, err := telegram.ClientFromEnvironment(telegram.Options{SessionStorage: &telegrammanager.EncryptedStorage{Path: sessionPath, Key: key}})
 	if err != nil {
-		return fmt.Errorf("Telegram configuration: %w", err)
+		return errors.New("invalid Telegram configuration; check APP_ID and APP_HASH")
 	}
 	manager := telegrammanager.New(client)
 	worker := transfer.NewWorker(store, manager)
 	worker.SetTempDir(tempDir)
 	server, err := api.New(store, manager, worker, db, os.Getenv("WEB_PASSWORD"))
 	if err != nil {
+		return err
+	}
+	if err := server.SetWebOrigin(os.Getenv("WEB_ORIGIN")); err != nil {
 		return err
 	}
 	static, err := web.Handler(os.Getenv("WEB_DIR"))

@@ -33,11 +33,25 @@ type Server struct {
 	worker    Worker
 	db        *gorm.DB
 	password  [32]byte
+	webOrigin string
 	mu        sync.Mutex
 	sessions  map[string]time.Time
 	attempts  map[string][]time.Time
 	monitorMu sync.RWMutex
 	metrics   MonitorData
+}
+
+// SetWebOrigin allows the browser origin of a trusted external reverse proxy.
+func (s *Server) SetWebOrigin(value string) error {
+	if value == "" {
+		return nil
+	}
+	u, err := url.Parse(value)
+	if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("WEB_ORIGIN must be an HTTPS origin without a path")
+	}
+	s.webOrigin = u.Scheme + "://" + strings.ToLower(u.Host)
+	return nil
 }
 
 type setting struct {
@@ -100,7 +114,9 @@ func (s *Server) sameOrigin() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if c.Request.Method != http.MethodGet && c.GetHeader("Origin") != "" {
 			origin, err := url.Parse(c.GetHeader("Origin"))
-			if err != nil || !strings.EqualFold(origin.Host, c.Request.Host) || (origin.Scheme != "http" && origin.Scheme != "https") {
+			ownOrigin := err == nil && origin.User == nil && origin.Path == "" && origin.RawQuery == "" && origin.Fragment == "" && strings.EqualFold(origin.Host, c.Request.Host) && (origin.Scheme == "http" || origin.Scheme == "https")
+			proxyOrigin := err == nil && s.webOrigin != "" && origin.Scheme == "https" && strings.EqualFold(origin.Scheme+"://"+origin.Host, s.webOrigin) && origin.Path == "" && origin.RawQuery == "" && origin.Fragment == "" && origin.User == nil
+			if !ownOrigin && !proxyOrigin {
 				c.AbortWithStatusJSON(403, gin.H{"error": "Invalid origin"})
 				return
 			}

@@ -80,3 +80,43 @@ func TestLoginAndAuthenticatedAPI(t *testing.T) {
 		t.Fatalf("logged out: %d", response.Code)
 	}
 }
+
+func TestExternalWebOrigin(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := transfer.NewSecureStore(db, bytes.Repeat([]byte{3}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(store, telegrammanager.New(nil), fakeWorker{}, db, "password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetWebOrigin("https://frontend.example"); err != nil {
+		t.Fatal(err)
+	}
+	r := s.Router(http.NotFoundHandler())
+	for _, tc := range []struct {
+		origin string
+		want   int
+	}{
+		{"https://frontend.example", 200},
+		{"https://evil.example", 403},
+		{"http://frontend.example", 403},
+		{"https://frontend.example.evil.test", 403},
+	} {
+		req := httptest.NewRequest("POST", "https://backend.example/api/auth/login", bytes.NewBufferString(`{"password":"password"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", tc.origin)
+		recorder := httptest.NewRecorder()
+		r.ServeHTTP(recorder, req)
+		if recorder.Code != tc.want {
+			t.Errorf("origin %q: got %d, want %d", tc.origin, recorder.Code, tc.want)
+		}
+	}
+	if err := s.SetWebOrigin("https://frontend.example/path"); err == nil {
+		t.Fatal("accepted origin with a path")
+	}
+}

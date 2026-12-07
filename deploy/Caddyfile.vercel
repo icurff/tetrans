@@ -1,0 +1,5 @@
+152-69-217-153.sslip.io {
+	reverse_proxy 127.0.0.1:8080 {
+		flush_interval -1
+	}
+}
