@@ -629,6 +629,7 @@ function TransferTable({
                       />
                     </div>
                     <small>
+                      {item.albumCount && item.albumCount > 1 ? `Đã chuẩn bị ${item.status === "COMPLETED" ? item.albumCount : item.albumUploaded ?? 0}/${item.albumCount} mục · ` : ""}
                       Gửi {bytes(item.uploadedBytes)}
                       {item.totalBytes > 0
                         ? ` / ${bytes(item.totalBytes)}`
@@ -828,8 +829,14 @@ function Transfers({ history = false }: { history?: boolean }) {
 }
 function NewTransfer({ close }: { close: () => void }) {
   const client = useQueryClient();
+  const parseURLs = (value: string) => value.split(/\s+/).filter(Boolean);
   const transferSchema = z.object({
-    url: z.url().refine((value) => /^https?:\/\//i.test(value), "URL phải dùng HTTP hoặc HTTPS"),
+    url: z.string().refine((value) => {
+      const urls = parseURLs(value);
+      return urls.length > 0 && urls.length <= 100 && urls.every((raw) => {
+        try { return ["http:", "https:"].includes(new URL(raw).protocol); } catch { return false; }
+      });
+    }, "Nhập từ 1 đến 100 URL HTTP hoặc HTTPS hợp lệ"),
     filename: z.string().max(255, "Tên tệp quá dài"),
     caption: z.string().max(1024, "Chú thích quá dài"),
     referer: z.string(), userAgent: z.string(), cookie: z.string().max(8192),
@@ -842,6 +849,7 @@ function NewTransfer({ close }: { close: () => void }) {
     defaultValues: { url: "", filename: "", caption: "", referer: "", userAgent: "", cookie: "", destination: "", mediaType: "document", quality: "", topicId: "", rotation: "0" },
   });
   const form = watch();
+  const urls = parseURLs(form.url);
   const [advanced, setAdvanced] = useState(false);
   const [mediaTypeChosen, setMediaTypeChosen] = useState(false);
   const chats = useQuery({
@@ -883,7 +891,7 @@ function NewTransfer({ close }: { close: () => void }) {
     },
   });
   const create = useMutation({
-    mutationFn: () => post("/transfers", { ...form, topicId: form.topicId ? Number(form.topicId) : 0, rotation: Number(form.rotation), sourceType: inspect.data?.type ?? "" }),
+    mutationFn: () => post("/transfers", { ...form, url: urls[0], urls, topicId: form.topicId ? Number(form.topicId) : 0, rotation: Number(form.rotation), sourceType: inspect.data?.type ?? "" }),
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: ["transfers"] });
       close();
@@ -895,8 +903,9 @@ function NewTransfer({ close }: { close: () => void }) {
     if (name === "mediaType") setMediaTypeChosen(true);
     if (name === "url" && !mediaTypeChosen) {
       try {
-        const pathname = new URL(value).pathname;
-        setValue("mediaType", /\.(?:ts|m3u8)$/i.test(pathname) ? "video" : "document");
+        const list = parseURLs(value);
+        const pathname = new URL(list[0]).pathname;
+        setValue("mediaType", list.length > 1 || /\.(?:ts|m3u8|jpe?g|png|webp)$/i.test(pathname) ? "video" : "document");
       } catch {
         setValue("mediaType", "document");
       }
@@ -922,7 +931,7 @@ function NewTransfer({ close }: { close: () => void }) {
         <div className="dialog-heading">
           <div>
             <h2 id="new-title">Tạo tác vụ truyền tải</h2>
-            <p>Gửi một video từ URL tới Telegram.</p>
+            <p>Gửi ảnh và video từ URL tới Telegram.</p>
           </div>
           <button className="icon" aria-label="Đóng" onClick={close}>
             <X size={20} />
@@ -932,19 +941,21 @@ function NewTransfer({ close }: { close: () => void }) {
           onSubmit={handleSubmit(() => create.mutate())}
         >
           <label>
-            URL video
-            <input
-              type="url"
-              placeholder="https://example.com/video.mp4"
+            URL ảnh hoặc video
+            <textarea
+              rows={3}
+              placeholder={"https://example.com/video.mp4\nhttps://example.com/anh.jpg"}
               required
               value={form.url}
               onChange={(e) => field("url", e.target.value)}
             />
+            <small>Mỗi link một dòng. Ảnh JPG, PNG, WebP hoặc video; tối đa 100 link, mỗi nhóm tối đa 10 mục.</small>
           </label>
+          {errors.url && <Notice>{errors.url.message}</Notice>}
           <button
             type="button"
             className="text-link inspect-button"
-            disabled={!form.url || inspect.isPending}
+            disabled={urls.length !== 1 || inspect.isPending}
             onClick={() => inspect.mutate()}
           >
             {inspect.isPending
@@ -1012,6 +1023,7 @@ function NewTransfer({ close }: { close: () => void }) {
               {topics.data?.length === 0 && <small>Group chưa có topic khả dụng.</small>}
             </label>
           )}
+          {urls.length > 1 && <p className="muted">{urls.length} mục · {Math.ceil(urls.length / 10)} nhóm. Chú thích và góc xoay áp dụng cho từng nhóm.</p>}
           <div className="form-row">
             <label>
               Tên tệp (tùy chọn)
@@ -1019,6 +1031,7 @@ function NewTransfer({ close }: { close: () => void }) {
                 value={form.filename}
                 onChange={(e) => field("filename", e.target.value)}
                 placeholder="video.mp4"
+                disabled={urls.length > 1}
               />
             </label>
             <label>
@@ -1026,9 +1039,10 @@ function NewTransfer({ close }: { close: () => void }) {
               <select
                 value={form.mediaType}
                 onChange={(e) => field("mediaType", e.target.value)}
+                disabled={urls.length > 1}
               >
                 <option value="document">Tệp</option>
-                <option value="video">Video</option>
+                <option value="video">Ảnh / video</option>
               </select>
             </label>
           </div>
@@ -1036,11 +1050,11 @@ function NewTransfer({ close }: { close: () => void }) {
             Xoay video
             <select value={form.rotation} onChange={(e) => field("rotation", e.target.value)}>
               <option value="0">Không xoay</option>
-              <option value="90">90° sang phải</option>
-              <option value="180">180°</option>
-              <option value="270">270° sang phải</option>
+              <option value="90">Xoay phải</option>
+              <option value="180">Xoay ngang</option>
+              <option value="270">Xoay trái</option>
             </select>
-            <small>Xoay bằng metadata, không mã hóa lại video. Cần tạo tệp tạm trước khi gửi.</small>
+            <small>Chỉ xoay video bằng metadata, không mã hóa lại. Ảnh giữ nguyên.</small>
           </label>
           <label>
             Chú thích (tùy chọn)

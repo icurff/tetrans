@@ -6,6 +6,8 @@ export interface Transfer {
   destination?: string;
   topicId?: number;
   topicTitle?: string;
+  albumCount?: number;
+  albumUploaded?: number;
   messageId?: number;
   downloadedBytes: number;
   uploadedBytes: number;

@@ -200,12 +200,16 @@ func (w *Worker) process(ctx context.Context, client *telegram.Client, task Task
 	finalizing := false
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
-		err = w.transfer(ctx, client, task, &finalizing)
+		if len(task.URLs) > 0 {
+			err = w.transferAlbum(ctx, client, task, &finalizing)
+		} else {
+			err = w.transfer(ctx, client, task, &finalizing, nil)
+		}
 		var retryable retryableError
 		if err == nil || finalizing || ctx.Err() != nil || !errors.As(err, &retryable) || attempt == 2 {
 			break
 		}
-		ok, updateErr := w.store.UpdateIfStatus(task.ID, []string{"PREPARING", "TRANSFERRING"}, map[string]any{"status": "RETRYING", "error": "Temporary network error. Retrying.", "downloaded_bytes": 0, "uploaded_bytes": 0})
+		ok, updateErr := w.store.UpdateIfStatus(task.ID, []string{"PREPARING", "TRANSFERRING"}, map[string]any{"status": "RETRYING", "error": "Temporary network error. Retrying.", "downloaded_bytes": 0, "uploaded_bytes": 0, "album_uploaded": 0})
 		if updateErr != nil || !ok {
 			break
 		}
@@ -249,7 +253,7 @@ func looksLikeHLS(contentType string, prefix []byte) bool {
 	return strings.Contains(strings.ToLower(contentType), "mpegurl") || bytes.HasPrefix(bytes.TrimSpace(prefix), []byte("#EXTM3U"))
 }
 
-func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Task, finalizing *bool) error {
+func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Task, finalizing *bool, onUploaded func(tg.InputMediaClass) error) error {
 	parsed, err := url.Parse(task.URL)
 	if err != nil || safehttp.ValidateURL(parsed) != nil {
 		return errors.New("invalid source URL")
@@ -280,6 +284,8 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 	var uploadReader io.Reader
 	var videoInfo media.Video
 	var localInput string
+	isImage := false
+	var sourceContentType string
 	var size int64
 	name := task.Filename
 	isHLS := strings.HasSuffix(strings.ToLower(parsed.Path), ".m3u8") || task.SourceType == "hls"
@@ -356,8 +362,11 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 			stopTracking()
 			stopTracking = nil
 			task.SourceType = "hls"
-			return w.transfer(ctx, client, task, finalizing)
+			return w.transfer(ctx, client, task, finalizing, onUploaded)
 		}
+		contentType := http.DetectContentType(prefix)
+		sourceContentType = contentType
+		isImage = contentType == "image/jpeg" || contentType == "image/png" || contentType == "image/webp"
 		if response.ContentLength > limit {
 			return errors.New("file exceeds Telegram size limit")
 		}
@@ -371,7 +380,7 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 		uploadReader = reader
 		size = response.ContentLength
 		isTS := strings.EqualFold(path.Ext(response.Request.URL.Path), ".ts") || strings.EqualFold(path.Ext(name), ".ts") || strings.Contains(strings.ToLower(response.Header.Get("Content-Type")), "video/mp2t") || (len(prefix) > 376 && prefix[0] == 0x47 && prefix[188] == 0x47 && prefix[376] == 0x47)
-		if size < 0 || isTS || task.Rotation != 0 {
+		if size < 0 || isTS || (task.Rotation != 0 && !isImage) || (task.AlbumCount > 0 && !isImage) {
 			f, err := os.CreateTemp(w.tempDir, "teletransfer-*")
 			if err != nil {
 				return errors.New("cannot create temporary file")
@@ -419,9 +428,15 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 				}
 				remuxedSource = true
 			}
+			if task.AlbumCount > 0 && !isImage && !isTS && task.Rotation == 0 {
+				videoInfo, err = media.Probe(ctx, localInput)
+				if err != nil {
+					return err
+				}
+			}
 		}
 	}
-	if task.Rotation != 0 {
+	if task.Rotation != 0 && !isImage {
 		rotated, info, err := media.RotateMP4(ctx, localInput, w.tempDir, task.Rotation, limit)
 		if err != nil {
 			return err
@@ -465,6 +480,26 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 	if !remuxedSource && reader.bytes.Load() != size {
 		return errors.New("source ended before its advertised size")
 	}
+	mimeType := mime.TypeByExtension(path.Ext(name))
+	if mimeType == "" {
+		mimeType = sourceContentType
+		if mimeType == "" {
+			mimeType = "application/octet-stream"
+		}
+	}
+	var uploaded tg.InputMediaClass
+	if isImage && task.MediaType == "video" {
+		uploaded = &tg.InputMediaUploadedPhoto{File: file}
+	} else {
+		media := &tg.InputMediaUploadedDocument{File: file, MimeType: mimeType, ForceFile: task.MediaType != "video", Attributes: []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: name}}}
+		if task.MediaType == "video" {
+			media.Attributes = append(media.Attributes, &tg.DocumentAttributeVideo{SupportsStreaming: true, Duration: videoInfo.Duration, W: videoInfo.Width, H: videoInfo.Height})
+		}
+		uploaded = media
+	}
+	if onUploaded != nil {
+		return onUploaded(uploaded)
+	}
 	var randomBytes [8]byte
 	if _, err := rand.Read(randomBytes[:]); err != nil {
 		return errors.New("cannot create message identifier")
@@ -481,15 +516,7 @@ func (w *Worker) transfer(ctx context.Context, client *telegram.Client, task Tas
 		return context.Canceled
 	}
 	*finalizing = true
-	mimeType := mime.TypeByExtension(path.Ext(name))
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
-	}
-	media := &tg.InputMediaUploadedDocument{File: file, MimeType: mimeType, ForceFile: task.MediaType != "video", Attributes: []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: name}}}
-	if task.MediaType == "video" {
-		media.Attributes = append(media.Attributes, &tg.DocumentAttributeVideo{SupportsStreaming: true, Duration: videoInfo.Duration, W: videoInfo.Width, H: videoInfo.Height})
-	}
-	request := &tg.MessagesSendMediaRequest{Peer: peer, Media: media, Message: task.Caption, RandomID: randomID}
+	request := &tg.MessagesSendMediaRequest{Peer: peer, Media: uploaded, Message: task.Caption, RandomID: randomID}
 	request.ReplyTo = topicReply(task.TopicID)
 	updates, err := client.API().MessagesSendMedia(ctx, request)
 	if err != nil {

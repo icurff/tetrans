@@ -17,6 +17,7 @@ import (
 type Task struct {
 	ID              uint      `gorm:"primaryKey" json:"id"`
 	URL             string    `gorm:"-" json:"-"`
+	URLs            []string  `gorm:"-" json:"-"`
 	Referer         string    `gorm:"-" json:"-"`
 	UserAgent       string    `gorm:"-" json:"-"`
 	Cookie          string    `gorm:"-" json:"-"`
@@ -26,6 +27,8 @@ type Task struct {
 	Destination     string    `json:"destination"`
 	TopicID         int       `json:"topicId,omitempty"`
 	Rotation        int       `json:"rotation,omitempty"`
+	AlbumCount      int       `json:"albumCount,omitempty"`
+	AlbumUploaded   int       `json:"albumUploaded,omitempty"`
 	TopicTitle      string    `json:"topicTitle,omitempty"`
 	MediaType       string    `json:"mediaType"`
 	Quality         string    `json:"quality,omitempty"`
@@ -68,10 +71,13 @@ func NewSecureStore(db *gorm.DB, key []byte) (*Store, error) {
 	return s, nil
 }
 
-type sourceData struct{ URL, Referer, UserAgent, Cookie string }
+type sourceData struct {
+	URL, Referer, UserAgent, Cookie string
+	URLs                            []string `json:",omitempty"`
+}
 
 func (s *Store) seal(task *Task) error {
-	data, err := json.Marshal(sourceData{task.URL, task.Referer, task.UserAgent, task.Cookie})
+	data, err := json.Marshal(sourceData{URL: task.URL, Referer: task.Referer, UserAgent: task.UserAgent, Cookie: task.Cookie, URLs: task.URLs})
 	if err != nil {
 		return err
 	}
@@ -119,6 +125,7 @@ func (s *Store) unseal(task *Task) error {
 		return err
 	}
 	task.URL, task.Referer, task.UserAgent, task.Cookie = source.URL, source.Referer, source.UserAgent, source.Cookie
+	task.URLs = source.URLs
 	return nil
 }
 
@@ -133,6 +140,23 @@ func (s *Store) CreateTask(task Task) (Task, error) {
 	}
 	err := s.db.Create(&task).Error
 	return task, err
+}
+
+// CreateTasks enqueues all groups together, preserving their ordering.
+func (s *Store) CreateTasks(tasks []Task) ([]Task, error) {
+	err := s.db.Transaction(func(tx *gorm.DB) error {
+		for i := range tasks {
+			tasks[i].Status = "QUEUED"
+			if err := s.seal(&tasks[i]); err != nil {
+				return err
+			}
+			if err := tx.Create(&tasks[i]).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return tasks, err
 }
 
 func (s *Store) List() ([]Task, error) {
@@ -193,5 +217,5 @@ func (s *Store) Recover() error {
 	if err := s.db.Model(&Task{}).Where("status = ?", "FINALIZING").Updates(map[string]any{"status": "NEEDS_REVIEW", "error": "Send result is unknown; check the destination before retrying."}).Error; err != nil {
 		return err
 	}
-	return s.db.Model(&Task{}).Where("status IN ?", []string{"PREPARING", "TRANSFERRING", "RETRYING"}).Update("status", "QUEUED").Error
+	return s.db.Model(&Task{}).Where("status IN ?", []string{"PREPARING", "TRANSFERRING", "RETRYING"}).Updates(map[string]any{"status": "QUEUED", "album_uploaded": 0}).Error
 }

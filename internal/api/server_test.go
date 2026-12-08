@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -11,6 +12,23 @@ import (
 	"teletransfer/internal/telegrammanager"
 	"teletransfer/internal/transfer"
 )
+
+func TestAlbumTasksChunkInOrder(t *testing.T) {
+	urls := make([]string, 21)
+	for i := range urls {
+		urls[i] = fmt.Sprintf("https://example.com/%d", i)
+	}
+	groups := albumTasks(transfer.Task{Destination: "self", Rotation: 90, Caption: "caption"}, urls)
+	if len(groups) != 3 {
+		t.Fatalf("got %d groups", len(groups))
+	}
+	for i, count := range []int{10, 10, 1} {
+		group := groups[i]
+		if group.AlbumCount != count || len(group.URLs) != count || group.URLs[0] != urls[i*10] || group.Rotation != 90 || group.Caption != "caption" {
+			t.Fatalf("group %d: %+v", i, group)
+		}
+	}
+}
 
 type fakeWorker struct{}
 

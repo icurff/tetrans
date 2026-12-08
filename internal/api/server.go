@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -233,16 +234,27 @@ func (s *Server) create(c *gin.Context) {
 	var in struct {
 		URL, Filename, Caption, Referer, UserAgent, Cookie, Destination, MediaType, Quality, SourceType string
 		TopicID, Rotation                                                                               int
+		URLs                                                                                            []string
 	}
 	if c.ShouldBindJSON(&in) != nil {
 		fail(c, 400, "Invalid request")
 		return
 	}
-	u, err := url.Parse(in.URL)
-	if err != nil || safehttp.ValidateURL(u) != nil {
-		fail(c, 400, "Enter a valid public HTTP or HTTPS URL")
+	if len(in.URLs) == 0 {
+		in.URLs = []string{in.URL}
+	}
+	if len(in.URLs) > 100 {
+		fail(c, 400, "Maximum 100 URLs per request")
 		return
 	}
+	for _, raw := range in.URLs {
+		u, err := url.Parse(raw)
+		if len(raw) > 8192 || err != nil || safehttp.ValidateURL(u) != nil {
+			fail(c, 400, "Enter valid public HTTP or HTTPS URLs")
+			return
+		}
+	}
+	var err error
 	status := s.telegram.Status()
 	if !status.Connected {
 		fail(c, 409, "Connect Telegram first")
@@ -301,13 +313,42 @@ func (s *Server) create(c *gin.Context) {
 		fail(c, 400, "Input too long")
 		return
 	}
-	task, err := s.store.CreateTask(transfer.Task{URL: in.URL, Filename: in.Filename, Caption: in.Caption, Referer: in.Referer, UserAgent: in.UserAgent, Cookie: in.Cookie, Destination: in.Destination, TopicID: in.TopicID, TopicTitle: topicTitle, Rotation: in.Rotation, MediaType: in.MediaType, Quality: in.Quality, SourceType: in.SourceType, TelegramUserID: status.UserID})
+	base := transfer.Task{Filename: in.Filename, Caption: in.Caption, Referer: in.Referer, UserAgent: in.UserAgent, Cookie: in.Cookie, Destination: in.Destination, TopicID: in.TopicID, TopicTitle: topicTitle, Rotation: in.Rotation, MediaType: in.MediaType, Quality: in.Quality, SourceType: in.SourceType, TelegramUserID: status.UserID}
+	if len(in.URLs) > 1 {
+		tasks, err := s.store.CreateTasks(albumTasks(base, in.URLs))
+		if err != nil {
+			fail(c, 500, "Cannot create transfers")
+			return
+		}
+		c.JSON(202, tasks)
+		return
+	}
+	base.URL = in.URLs[0]
+	task, err := s.store.CreateTask(base)
 	if err != nil {
 		fail(c, 500, "Cannot create transfer")
 		return
 	}
 	c.JSON(202, task)
 }
+func albumTasks(base transfer.Task, urls []string) []transfer.Task {
+	var groups []transfer.Task
+	for start := 0; start < len(urls); start += 10 {
+		end := start + 10
+		if end > len(urls) {
+			end = len(urls)
+		}
+		task := base
+		task.URLs = append([]string(nil), urls[start:end]...)
+		task.URL = task.URLs[0]
+		task.AlbumCount = len(task.URLs)
+		task.Filename = fmt.Sprintf("Nhóm %d (%d mục)", len(groups)+1, task.AlbumCount)
+		task.MediaType, task.SourceType, task.Quality = "video", "direct", ""
+		groups = append(groups, task)
+	}
+	return groups
+}
+
 func taskID(c *gin.Context) (uint, error) {
 	v, err := strconv.ParseUint(c.Param("id"), 10, 64)
 	if err != nil || v == 0 {
@@ -348,7 +389,7 @@ func (s *Server) retry(c *gin.Context) {
 		fail(c, 409, "Reconnect the original Telegram account")
 		return
 	}
-	changed, err := s.store.UpdateIfStatus(id, []string{"FAILED", "CANCELLED"}, map[string]any{"status": "QUEUED", "error": "", "downloaded_bytes": 0, "uploaded_bytes": 0, "total_bytes": 0, "random_id": 0})
+	changed, err := s.store.UpdateIfStatus(id, []string{"FAILED", "CANCELLED"}, map[string]any{"status": "QUEUED", "error": "", "downloaded_bytes": 0, "uploaded_bytes": 0, "total_bytes": 0, "random_id": 0, "album_uploaded": 0})
 	if err != nil {
 		fail(c, 500, "Cannot retry transfer")
 		return

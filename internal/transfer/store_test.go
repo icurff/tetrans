@@ -101,3 +101,33 @@ func TestCorruptSourceDoesNotBlockQueue(t *testing.T) {
 		t.Fatalf("queue blocked: %v %+v", err, got)
 	}
 }
+
+func TestAlbumSourcesEncryptedAndOrdered(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewSecureStore(db, bytes.Repeat([]byte{7}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	groups, err := store.CreateTasks([]Task{{URL: "https://example.com/one?token=secret", URLs: []string{"https://example.com/one?token=secret", "https://example.com/two"}, AlbumCount: 2}, {URL: "https://example.com/three"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := store.Get(groups[0].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(stored.Secret, []byte("secret")) || bytes.Contains(stored.Secret, []byte("two")) {
+		t.Fatal("album URLs are not encrypted")
+	}
+	claimed, err := store.Claim()
+	if err != nil || len(claimed.URLs) != 2 || claimed.URLs[1] != "https://example.com/two" {
+		t.Fatalf("wrong first group: %+v %v", claimed, err)
+	}
+	claimed, err = store.Claim()
+	if err != nil || claimed.ID != groups[1].ID {
+		t.Fatalf("wrong second group: %+v %v", claimed, err)
+	}
+}
