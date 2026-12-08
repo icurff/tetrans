@@ -131,3 +131,55 @@ func TestAlbumSourcesEncryptedAndOrdered(t *testing.T) {
 		t.Fatalf("wrong second group: %+v %v", claimed, err)
 	}
 }
+
+func TestEditFailedAndQueue(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := NewSecureStore(db, bytes.Repeat([]byte{9}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := store.CreateTask(Task{URL: "https://example.com/old?token=secret", Cookie: "private", Referer: "old"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.GetFailedSource(task.ID); err == nil {
+		t.Fatal("queued task exposed as editable")
+	}
+	if err := store.Update(task.ID, map[string]any{"status": "FAILED", "error": "source failed", "uploaded_bytes": 55}); err != nil {
+		t.Fatal(err)
+	}
+	edit, err := store.GetFailedSource(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := append([]byte(nil), edit.Secret...)
+	edit.URL = "https://example.com/new?token=replacement"
+	edit.Referer = "https://example.com/"
+	changed, err := store.EditFailedAndQueue(edit, old)
+	if err != nil || !changed {
+		t.Fatalf("edit failed: %v", err)
+	}
+	if changed, err := store.EditFailedAndQueue(edit, old); err != nil || changed {
+		t.Fatal("stale edit was accepted", err)
+	}
+	stored, err := store.Get(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status != "QUEUED" || stored.Error != "" || stored.UploadedBytes != 0 {
+		t.Fatalf("bad state: %+v", stored)
+	}
+	if bytes.Contains(stored.Secret, []byte("replacement")) || bytes.Contains(stored.Secret, []byte("private")) {
+		t.Fatal("edited source is not encrypted")
+	}
+	claimed, err := store.Claim()
+	if err != nil || claimed.URL != edit.URL || claimed.Cookie != "private" || claimed.Referer != edit.Referer {
+		t.Fatalf("source not preserved: %v", err)
+	}
+	if _, err := store.GetFailedSource(task.ID); err == nil {
+		t.Fatal("active task exposed as editable")
+	}
+}

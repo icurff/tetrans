@@ -80,6 +80,6 @@ Keep the environment file and `/var/lib/teletransfer` private. Back up the datab
 
 ## Vercel frontend with Ubuntu backend
 
-Set the Vercel project root directory to `frontend`. The `frontend/vercel.json` rewrite forwards `/api` to `https://152-69-217-153.sslip.io`, while other routes serve the SPA. The browser keeps the Vercel origin, including its login cookie and SSE requests. Configure `WEB_ORIGIN=https://frontend-zeta-six-69.vercel.app` on the backend so that requests from this origin pass the origin check. Change both settings if the public origins change.
+Set the Vercel project root directory to `frontend`. The `frontend/vercel.json` rewrite forwards `/api` to `https://152-69-217-153.sslip.io`, while other routes serve the SPA. The browser keeps the Vercel origin, including its login cookie and SSE requests. Configure `WEB_ORIGIN=https://tetran.vercel.app` on the backend so that requests from this origin pass the origin check. Change both settings if the public origins change.
 
 `deploy/Caddyfile.vercel` configures Caddy for the VPS hostname. DNS and inbound TCP 80 and 443 must reach the VPS for Caddy to provision and renew the HTTPS certificate. The Go service remains bound to `127.0.0.1:8080`. After starting the service, sign in to Telegram on the dashboard. Each server keeps its own Telegram session and task database.

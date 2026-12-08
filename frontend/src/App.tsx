@@ -560,6 +560,7 @@ function TransferTable({
   compact?: boolean;
 }) {
   const client = useQueryClient();
+  const [editingId, setEditingId] = useState<number | null>(null);
   const action = useMutation({
     mutationFn: ({
       id,
@@ -679,6 +680,9 @@ function TransferTable({
                           Thử lại
                         </button>
                       )}
+                      {item.status === "FAILED" && (
+                        <button onClick={() => setEditingId(item.id)} disabled={action.isPending}>Sửa và thử lại</button>
+                      )}
                       {[
                         "COMPLETED",
                         "FAILED",
@@ -704,6 +708,7 @@ function TransferTable({
           </tbody>
         </table>
       </div>
+      {editingId !== null && <EditTransfer id={editingId} close={() => setEditingId(null)} />}
     </>
   );
 }
@@ -827,16 +832,31 @@ function Transfers({ history = false }: { history?: boolean }) {
     </>
   );
 }
-function NewTransfer({ close }: { close: () => void }) {
+type EditableTransfer = {
+  id: number; urls: string[]; referer: string; userAgent: string; hasCookie: boolean;
+  filename: string; caption: string; destination: string; topicId: number; rotation: number;
+  mediaType: string; quality: string; sourceType: string;
+};
+
+function EditTransfer({ id, close }: { id: number; close: () => void }) {
+  const query = useQuery({ queryKey: ["edit-transfer", id], queryFn: () => request<EditableTransfer>(`/transfers/${id}/edit`), retry: false, gcTime: 0 });
+  if (query.data) return <NewTransfer close={close} edit={query.data} />;
+  return <div className="overlay"><div className="dialog" role="dialog" aria-modal="true" aria-label="Sửa tác vụ">
+    {query.isLoading ? <Loading /> : <Notice retry={() => void query.refetch()}>{errorText(query.error)}</Notice>}
+    <div className="dialog-actions"><button type="button" className="secondary" onClick={close}>Đóng</button></div>
+  </div></div>;
+}
+
+function NewTransfer({ close, edit }: { close: () => void; edit?: EditableTransfer }) {
   const client = useQueryClient();
   const parseURLs = (value: string) => value.split(/\s+/).filter(Boolean);
   const transferSchema = z.object({
     url: z.string().refine((value) => {
       const urls = parseURLs(value);
-      return urls.length > 0 && urls.length <= 100 && urls.every((raw) => {
+      return urls.length > 0 && urls.length <= (edit ? 10 : 100) && urls.every((raw) => {
         try { return ["http:", "https:"].includes(new URL(raw).protocol); } catch { return false; }
       });
-    }, "Nhập từ 1 đến 100 URL HTTP hoặc HTTPS hợp lệ"),
+    }, edit ? "Nhập từ 1 đến 10 URL HTTP hoặc HTTPS hợp lệ" : "Nhập từ 1 đến 100 URL HTTP hoặc HTTPS hợp lệ"),
     filename: z.string().max(255, "Tên tệp quá dài"),
     caption: z.string().max(1024, "Chú thích quá dài"),
     referer: z.string(), userAgent: z.string(), cookie: z.string().max(8192),
@@ -846,12 +866,13 @@ function NewTransfer({ close }: { close: () => void }) {
   type TransferForm = z.infer<typeof transferSchema>;
   const { watch, setValue, getValues, handleSubmit, formState: { errors } } = useForm<TransferForm>({
     resolver: zodResolver(transferSchema),
-    defaultValues: { url: "", filename: "", caption: "", referer: "", userAgent: "", cookie: "", destination: "", mediaType: "document", quality: "", topicId: "", rotation: "0" },
+    defaultValues: { url: edit?.urls.join("\n") ?? "", filename: edit?.filename ?? "", caption: edit?.caption ?? "", referer: edit?.referer ?? "", userAgent: edit?.userAgent ?? "", cookie: "", destination: edit?.destination ?? "", mediaType: edit?.mediaType ?? "document", quality: edit?.quality ?? "", topicId: edit?.topicId ? String(edit.topicId) : "", rotation: String(edit?.rotation ?? 0) },
   });
   const form = watch();
   const urls = parseURLs(form.url);
-  const [advanced, setAdvanced] = useState(false);
-  const [mediaTypeChosen, setMediaTypeChosen] = useState(false);
+  const [advanced, setAdvanced] = useState(!!edit);
+  const [clearCookie, setClearCookie] = useState(false);
+  const [mediaTypeChosen, setMediaTypeChosen] = useState(!!edit);
   const chats = useQuery({
     queryKey: ["chats"],
     queryFn: () => request<Chat[]>("/telegram/chats"),
@@ -867,9 +888,9 @@ function NewTransfer({ close }: { close: () => void }) {
     queryFn: () => request<{ destination: string }>("/telegram/default"),
   });
   useEffect(() => {
-    if (defaultChat.data?.destination && !getValues("destination"))
+    if (!edit && defaultChat.data?.destination && !getValues("destination"))
       setValue("destination", defaultChat.data.destination);
-  }, [defaultChat.data, getValues, setValue]);
+  }, [defaultChat.data, edit, getValues, setValue]);
   const inspect = useMutation({
     mutationFn: () =>
       post<{
@@ -891,7 +912,11 @@ function NewTransfer({ close }: { close: () => void }) {
     },
   });
   const create = useMutation({
-    mutationFn: () => post("/transfers", { ...form, url: urls[0], urls, topicId: form.topicId ? Number(form.topicId) : 0, rotation: Number(form.rotation), sourceType: inspect.data?.type ?? "" }),
+    mutationFn: () => {
+      const sourceType = inspect.data?.type ?? (edit && form.url === edit.urls.join("\n") ? edit.sourceType : "direct");
+      const body = { ...form, url: urls[0], urls, topicId: form.topicId ? Number(form.topicId) : 0, rotation: Number(form.rotation), sourceType, cookie: edit ? (clearCookie ? "" : form.cookie || null) : form.cookie };
+      return post(edit ? `/transfers/${edit.id}/edit` : "/transfers", body);
+    },
     onSuccess: () => {
       void client.invalidateQueries({ queryKey: ["transfers"] });
       close();
@@ -930,8 +955,8 @@ function NewTransfer({ close }: { close: () => void }) {
       >
         <div className="dialog-heading">
           <div>
-            <h2 id="new-title">Tạo tác vụ truyền tải</h2>
-            <p>Gửi ảnh và video từ URL tới Telegram.</p>
+            <h2 id="new-title">{edit ? "Sửa tác vụ thất bại" : "Tạo tác vụ truyền tải"}</h2>
+            <p>{edit ? "Cập nhật thông tin rồi đưa tác vụ vào hàng đợi." : "Gửi ảnh và video từ URL tới Telegram."}</p>
           </div>
           <button className="icon" aria-label="Đóng" onClick={close}>
             <X size={20} />
@@ -949,7 +974,7 @@ function NewTransfer({ close }: { close: () => void }) {
               value={form.url}
               onChange={(e) => field("url", e.target.value)}
             />
-            <small>Mỗi link một dòng. Ảnh JPG, PNG, WebP hoặc video; tối đa 100 link, mỗi nhóm tối đa 10 mục.</small>
+            <small>{edit ? "Mỗi link một dòng; tối đa 10 link cho tác vụ này." : "Mỗi link một dòng. Ảnh JPG, PNG, WebP hoặc video; tối đa 100 link, mỗi nhóm tối đa 10 mục."}</small>
           </label>
           {errors.url && <Notice>{errors.url.message}</Notice>}
           <button
@@ -1094,8 +1119,11 @@ function NewTransfer({ close }: { close: () => void }) {
                   autoComplete="off"
                   value={form.cookie}
                   onChange={(e) => field("cookie", e.target.value)}
+                  disabled={clearCookie}
                 />
+                {edit?.hasCookie && <small>Để trống để giữ cookie đã lưu; cookie được xóa nếu bạn đổi sang nguồn khác. Kiểm tra nguồn chỉ dùng cookie mới nhập.</small>}
               </label>
+              {edit?.hasCookie && <label><input type="checkbox" checked={clearCookie} onChange={(e) => setClearCookie(e.target.checked)} /> Xóa cookie đã lưu</label>}
             </div>
           )}
           {create.error && <Notice>{errorText(create.error)}</Notice>}
@@ -1105,7 +1133,7 @@ function NewTransfer({ close }: { close: () => void }) {
             </button>
               <button className="primary" disabled={create.isPending || (!!selectedChat?.forum && (!form.topicId || topics.isFetching || !!topics.error))}>
               <CloudUpload size={17} />{" "}
-              {create.isPending ? "Đang tạo…" : "Bắt đầu truyền"}
+              {create.isPending ? (edit ? "Đang lưu…" : "Đang tạo…") : (edit ? "Lưu và thử lại" : "Bắt đầu truyền")}
             </button>
           </div>
         </form>

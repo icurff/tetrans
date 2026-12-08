@@ -204,6 +204,38 @@ func (s *Store) Get(id uint) (Task, error) {
 	err := s.db.First(&task, id).Error
 	return task, err
 }
+
+// GetFailedSource reads the encrypted source only for a failed task.
+func (s *Store) GetFailedSource(id uint) (Task, error) {
+	task, err := s.Get(id)
+	if err != nil {
+		return Task{}, err
+	}
+	if task.Status != "FAILED" {
+		return Task{}, errors.New("task is not failed")
+	}
+	if err := s.unseal(&task); err != nil {
+		return Task{}, err
+	}
+	return task, nil
+}
+
+// EditFailedAndQueue persists the edited source and queues it in one conditional update.
+func (s *Store) EditFailedAndQueue(task Task, expectedSecret []byte) (bool, error) {
+	if err := s.seal(&task); err != nil {
+		return false, err
+	}
+	values := map[string]any{
+		"secret": task.Secret, "filename": task.Filename, "caption": task.Caption,
+		"destination": task.Destination, "topic_id": task.TopicID, "topic_title": task.TopicTitle,
+		"rotation": task.Rotation, "media_type": task.MediaType, "quality": task.Quality,
+		"source_type": task.SourceType, "album_count": task.AlbumCount, "album_uploaded": 0,
+		"status": "QUEUED", "error": "", "downloaded_bytes": 0, "uploaded_bytes": 0,
+		"total_bytes": 0, "random_id": 0, "message_id": 0,
+	}
+	r := s.db.Model(&Task{}).Where("id = ? AND status = ? AND secret = ?", task.ID, "FAILED", expectedSecret).Updates(values)
+	return r.RowsAffected == 1, r.Error
+}
 func (s *Store) Delete(id uint) error { return s.db.Delete(&Task{}, id).Error }
 func (s *Store) Transition(id uint, from []string, to string) (bool, error) {
 	r := s.db.Model(&Task{}).Where("id = ? AND status IN ?", id, from).Updates(map[string]any{"status": to, "error": ""})

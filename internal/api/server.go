@@ -87,6 +87,8 @@ func (s *Server) Router(static http.Handler) *gin.Engine {
 	api.POST("/auth/logout", s.logout)
 	api.GET("/transfers", s.list)
 	api.POST("/transfers", s.create)
+	api.GET("/transfers/:id/edit", s.getFailedEdit)
+	api.POST("/transfers/:id/edit", s.editFailed)
 	api.POST("/transfers/:id/cancel", s.cancel)
 	api.POST("/transfers/:id/retry", s.retry)
 	api.DELETE("/transfers/:id", s.remove)

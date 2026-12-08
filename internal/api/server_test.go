@@ -138,3 +138,40 @@ func TestExternalWebOrigin(t *testing.T) {
 		t.Fatal("accepted origin with a path")
 	}
 }
+
+func TestEditEndpointRejectsActiveTask(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := transfer.NewSecureStore(db, bytes.Repeat([]byte{4}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	task, err := store.CreateTask(transfer.Task{URL: "https://example.com/video?secret=token", Cookie: "private"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := New(store, telegrammanager.New(nil), fakeWorker{}, db, "password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := s.Router(http.NotFoundHandler())
+	path := fmt.Sprintf("/api/transfers/%d/edit", task.ID)
+	response := httptest.NewRecorder()
+	r.ServeHTTP(response, httptest.NewRequest("GET", path, nil))
+	if response.Code != 401 {
+		t.Fatalf("unauthenticated edit: %d", response.Code)
+	}
+	login := httptest.NewRequest("POST", "/api/auth/login", bytes.NewBufferString(`{"password":"password"}`))
+	login.Header.Set("Content-Type", "application/json")
+	response = httptest.NewRecorder()
+	r.ServeHTTP(response, login)
+	request := httptest.NewRequest("GET", path, nil)
+	request.AddCookie(response.Result().Cookies()[0])
+	response = httptest.NewRecorder()
+	r.ServeHTTP(response, request)
+	if response.Code != 409 || bytes.Contains(response.Body.Bytes(), []byte("private")) || bytes.Contains(response.Body.Bytes(), []byte("token")) {
+		t.Fatalf("active edit: %d %s", response.Code, response.Body)
+	}
+}
